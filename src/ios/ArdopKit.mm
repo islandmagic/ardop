@@ -39,6 +39,10 @@ static ArdopKit *g_externalAudioKit = nil;
 static id<ArdopKitExternalAudioSink> g_externalAudioSink = nil;
 /// Kit that owns the sync PTT hook (independent of external-audio enable).
 static ArdopKit *g_pttHandlerKit = nil;
+/// Process-wide owner of ardopmain() / pump threads. A second ArdopKit must not
+/// start while another is running — Modulate.c globals are not re-entrant.
+static pthread_mutex_t g_activeModemMu = PTHREAD_MUTEX_INITIALIZER;
+static ArdopKit *g_activeModemKit = nil;
 
 static void ardopkit_ptt_trampoline(bool on, void *ctx)
 {
@@ -184,11 +188,23 @@ static void *ardopkit_pump_main(void *ctx)
 
 - (BOOL)startWithConfiguration:(ArdopKitConfiguration *)configuration
 {
+	pthread_mutex_lock(&g_activeModemMu);
 	pthread_mutex_lock(&_mu);
 	if (_workerRunning)
 	{
 		pthread_mutex_unlock(&_mu);
+		pthread_mutex_unlock(&g_activeModemMu);
 		return YES;
+	}
+
+	// ardopmain() and SampleSink use process-wide C globals. A second kit would
+	// race the modulator and crash (EXC_BAD_ACCESS in SampleSink / RemodulateLastFrame).
+	if (g_activeModemKit != nil && g_activeModemKit != self)
+	{
+		pthread_mutex_unlock(&_mu);
+		pthread_mutex_unlock(&g_activeModemMu);
+		ZF_LOGE("ArdopKit: refusing start — another modem instance is already running");
+		return NO;
 	}
 
 	// Embedded iOS build bypasses ardopcf main(), so initialize Reed-Solomon here.
@@ -207,6 +223,9 @@ static void *ardopkit_pump_main(void *ctx)
 	blnClosing = false;
 	_pumpStop = false;
 
+	// Claim ownership before spawning threads so a concurrent start fails closed.
+	g_activeModemKit = self;
+
 	// Register the sync PTT hook before the worker starts so the first ConReq
 	// KeyPTT(true) is never missed. Independent of external-audio enable.
 	g_pttHandlerKit = self;
@@ -215,12 +234,17 @@ static void *ardopkit_pump_main(void *ctx)
 	int rc = pthread_create(&_workerThread, NULL, ardopkit_worker_main, (__bridge void *)self);
 	if (rc != 0)
 	{
+		g_activeModemKit = nil;
+		g_pttHandlerKit = nil;
+		ardop_host_set_ptt_handler(NULL, NULL);
 		pthread_mutex_unlock(&_mu);
+		pthread_mutex_unlock(&g_activeModemMu);
 		ZF_LOGE("ArdopKit: failed to create worker thread (%d)", rc);
 		return NO;
 	}
 	_workerRunning = true;
 	pthread_mutex_unlock(&_mu);
+	pthread_mutex_unlock(&g_activeModemMu);
 
 	rc = pthread_create(&_pumpThread, NULL, ardopkit_pump_main, (__bridge void *)self);
 	if (rc == 0)
@@ -273,11 +297,15 @@ static void *ardopkit_pump_main(void *ctx)
 	InitializeConnection();
 	ardop_host_reset();
 
+	pthread_mutex_lock(&g_activeModemMu);
 	pthread_mutex_lock(&_mu);
 	_workerRunning = false;
 	_stopRequested = false;
 	_pumpRunning = false;
+	if (g_activeModemKit == self)
+		g_activeModemKit = nil;
 	pthread_mutex_unlock(&_mu);
+	pthread_mutex_unlock(&g_activeModemMu);
 
 	[self notifyRunState:ArdopKitRunStateStopped];
 }

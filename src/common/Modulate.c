@@ -208,6 +208,22 @@ bool SampleSink(short Sample) {
 	// This version is passed samples one at a time, as we don't have
 	// enough RAM in embedded systems to hold a full audio frame
 
+	// Guard against torn modulator state (e.g. two ardopmain loops racing).
+	// Prefer a clean failure over EXC_BAD_ACCESS on a garbage index.
+	enum { kFilterSlotCount = 32, kLast120Capacity = 121 };
+	if (TxIndex < 0 || TxIndex > 1
+		|| Number < 0 || Number >= SendSize
+		|| Last120Get < 0 || Last120Get >= kLast120Capacity
+		|| Last120Put < 0 || Last120Put >= kLast120Capacity
+		|| first < 0 || last < first || last >= kFilterSlotCount
+	) {
+		ZF_LOGE(
+			"SampleSink: refusing write (TxIndex=%d Number=%d Last120Get=%d Last120Put=%d first=%d last=%d)",
+			TxIndex, Number, Last120Get, Last120Put, first, last
+		);
+		return false;
+	}
+
 	int intFilLen = intN / 2;
 	int j;
 	float intFilteredSample = 0;  // Filtered sample
@@ -307,6 +323,10 @@ bool SampleSink(short Sample) {
 		else if (intFilteredSample < -32700)
 			intFilteredSample = -32700;
 
+		if (Number < 0 || Number >= SendSize || TxIndex < 0 || TxIndex > 1) {
+			ZF_LOGE("SampleSink: txbuffer index out of range (TxIndex=%d Number=%d)", TxIndex, Number);
+			return false;
+		}
 		txbuffer[TxIndex][Number++] = (short)intFilteredSample;
 		   if (Number == SendSize) {
 			   static int sendtoCardCallCount = 0;
@@ -323,6 +343,10 @@ bool SampleSink(short Sample) {
 		   }
 	}
 
+	if (Last120Put < 0 || Last120Put >= kLast120Capacity) {
+		ZF_LOGE("SampleSink: Last120Put out of range (%d)", Last120Put);
+		return false;
+	}
 	Last120[Last120Put++] = Sample;
 
 	if (Last120Put == 121)
