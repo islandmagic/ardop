@@ -91,6 +91,7 @@ OBJS_IOS = \
 # macOS-only object files (stubs for initial scaffolding)
 OBJS_MAC = \
 	$(BUILDDIR)/src/macos/CoreAudioSound.o \
+	$(BUILDDIR)/src/macos/PCMSocketSound.o \
 	$(BUILDDIR)/src/macos/MacSerial.o \
 	$(BUILDDIR)/src/macos/MacCM108.o \
 	$(BUILDDIR)/src/macos/os_util.o \

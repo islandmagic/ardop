@@ -33,6 +33,7 @@
 #include "common/ptt.h"
 #include "common/os_util.h"
 #include "common/wav.h"
+#include "PCMSocketSound.h"
 
 extern char DecodeWav[5][256];
 extern struct WavFile *txwff;  // For recording of filtered TX audio
@@ -837,12 +838,17 @@ static bool coreaudio_headless_capture(void)
         return true;
     if (CaptureDevice[0] == '\0')
         return true;
+    // PCMSOCKET owns capture I/O; keep CoreAudio units offline.
+    if (pcm_socket_is_device(CaptureDevice))
+        return true;
     return dev_is_nosound(CaptureDevice);
 }
 
 static bool coreaudio_headless_playback(void)
 {
     if (PlaybackDevice[0] == '\0')
+        return true;
+    if (pcm_socket_is_device(PlaybackDevice))
         return true;
     return dev_is_nosound(PlaybackDevice);
 }
@@ -2244,6 +2250,22 @@ bool OpenSoundPlayback(char *devstr, int ch)
         updateWebGuiAudioConfig(false);
         return true; // Success (audio intentionally disabled)
     }
+    if (pcm_socket_is_device(devstr))
+    {
+        if (!pcm_socket_open_playback(devstr))
+            return false;
+        TXEnabled = true;
+        SoundIsPlaying = false;
+        audioPlaying = false;
+        strncpy(PlaybackDevice, devstr, DEVSTRSZ - 1);
+        PlaybackDevice[DEVSTRSZ - 1] = '\0';
+        Pch = ch;
+        ZF_LOGI("Playback PCMSOCKET selected (%s)", PlaybackDevice);
+        ReinitCoreAudioIfNeeded();
+        updateWebGuiAudioConfig(false);
+        snprintf(last_tx_dev, DEVSTRSZ, "%s", PlaybackDevice);
+        return true;
+    }
     // Accept any non-empty string (stub). Real implementation will validate.
     TXEnabled = true;
     strncpy(PlaybackDevice, devstr, DEVSTRSZ - 1);
@@ -2300,6 +2322,21 @@ bool OpenSoundCapture(char *devstr, int ch)
         updateWebGuiAudioConfig(false);
         return true;
     }
+    if (pcm_socket_is_device(devstr))
+    {
+        if (!pcm_socket_open_capture(devstr))
+            return false;
+        RXEnabled = true;
+        RXSilent = false;
+        strncpy(CaptureDevice, devstr, DEVSTRSZ - 1);
+        CaptureDevice[DEVSTRSZ - 1] = '\0';
+        Cch = ch;
+        ZF_LOGI("Capture PCMSOCKET selected (%s)", CaptureDevice);
+        ReinitCoreAudioIfNeeded();
+        updateWebGuiAudioConfig(false);
+        snprintf(last_rx_dev, DEVSTRSZ, "%s", CaptureDevice);
+        return true;
+    }
     // Accept any non-empty string (stub). Real implementation will validate.
     RXEnabled = true;
     RXSilent = false;
@@ -2326,6 +2363,8 @@ void CloseSoundPlayback(bool do_getdevices)
 {
     char prev[DEVSTRSZ];
     snprintf(prev, sizeof(prev), "%s", PlaybackDevice);
+    if (pcm_socket_is_device(prev))
+        pcm_socket_close_playback();
     PlaybackDevice[0] = '\0';
     SoundIsPlaying = false;
     TXEnabled = false;
@@ -2341,6 +2380,8 @@ void CloseSoundCapture(bool do_getdevices)
 {
     char prev[DEVSTRSZ];
     snprintf(prev, sizeof(prev), "%s", CaptureDevice);
+    if (pcm_socket_is_device(prev))
+        pcm_socket_close_capture();
     CaptureDevice[0] = '\0';
     RXEnabled = false;
     ReinitCoreAudioIfNeeded(); // Re-evaluate
@@ -2361,6 +2402,10 @@ bool SendtoCard(int n)
     if (dev_is_nosound(PlaybackDevice))
     {
         return true; // Diagnostic/no-audio mode
+    }
+    if (pcm_socket_is_device(PlaybackDevice))
+    {
+        return pcm_socket_sendto_card(n);
     }
 
     if (!TXEnabled || !coreAudioInitialized || (!outputAudioUnit && !testBypassOutputHandleCheck))
@@ -2418,6 +2463,12 @@ bool SendtoCard(int n)
 void PollReceivedSamples()
 {
     CheckAndRecoverAudioHealth();
+
+    if (pcm_socket_is_device(CaptureDevice) && RXEnabled)
+    {
+        pcm_socket_poll_received();
+        return;
+    }
 
     // Only run if RX is enabled and input is active
     if (!RXEnabled || !coreAudioInputActive)
@@ -2540,6 +2591,13 @@ void MacVirtualCaptureFeed(const short *samples, size_t count)
 
 bool SoundFlush()
 {
+    if (pcm_socket_is_device(PlaybackDevice))
+    {
+        bool ok = pcm_socket_sound_flush();
+        KeyPTT(false);
+        return ok && TXEnabled;
+    }
+
     // Wait for all staged audio to finish playing
     if (audioPlaying && (outputAudioUnit || testBypassOutputHandleCheck))
     {
