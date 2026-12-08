@@ -7,8 +7,10 @@
  * - RX: installTap (or external 48 kHz feed) converts to 12 kHz mono int16
  *       into a ring. ardopmain’s PollReceivedSamples() drains ReceiveSize
  *       blocks and calls ProcessNewSamples() when Capturing else
- *       PreprocessNewSamples(). StartCaptureInternal() purges the ring so
- *       TX-era samples never delay the remote’s reply.
+ *       PreprocessNewSamples(). After mic TX, StartCaptureInternal() purges
+ *       the ring so local TX-era junk never delays SearchingForLeader. On
+ *       external/full-duplex audio the peer’s reply is already in the ring
+ *       during SoundFlush, so that path keeps the buffered samples.
  * - TX: SendtoCard() copies 12kHz int16 into a ring (same sizing idea as macOS
  *       CoreAudioSound.c). AVAudioSourceNode pulls continuously at the hardware
  *       rate and applies the same linear SRC as macOS’s non-converter path —
@@ -179,21 +181,20 @@ extern "C" void ArdopExternalAudioFeedRx(const short *pcm48k, size_t count)
 	size_t outn = 0;
 	for (size_t i = 0; i < count; i++)
 	{
-		g_ext_rx_carry_sum += pcm48k[i];
-		if (++g_ext_rx_carry_count == 4)
+		// Take every 4th sample (phase 0) — matches ardopcf PCMSOCKET downsample
+		// of repeat-4 TX. Boxcar averaging is unnecessary for that path.
+		if (g_ext_rx_carry_count == 0)
+			out[outn++] = pcm48k[i];
+		g_ext_rx_carry_count = (g_ext_rx_carry_count + 1) & 3;
+		if (outn == sizeof(out) / sizeof(out[0]))
 		{
-			out[outn++] = (int16_t)(g_ext_rx_carry_sum / 4);
-			g_ext_rx_carry_sum = 0;
-			g_ext_rx_carry_count = 0;
-			if (outn == sizeof(out) / sizeof(out[0]))
-			{
-				(void)rx_ring_push(out, outn);
-				outn = 0;
-			}
+			(void)rx_ring_push(out, outn);
+			outn = 0;
 		}
 	}
 	if (outn > 0)
 		(void)rx_ring_push(out, outn);
+	(void)g_ext_rx_carry_sum;
 }
 
 // Upsample one 12 kHz block ×4 (linear interpolation) and hand it to the host sink.
@@ -207,16 +208,16 @@ static bool ios_external_sendtocard(const short *samples12k, int n)
 	if (n > SendSize)
 		n = SendSize;
 
-	short prev = g_ext_tx_has_last_sample ? g_ext_tx_last_sample : samples12k[0];
+	// Repeat-4 upsample matches ardopcf PCMSOCKET and takes every-4th cleanly
+	// on the peer. Linear interpolation smeared 4FSK tones across the null radio.
 	size_t outn = 0;
 	for (int i = 0; i < n; i++)
 	{
 		short cur = samples12k[i];
-		for (int k = 1; k <= 4; k++)
-			out48k[outn++] = (short)(prev + ((int)(cur - prev) * k) / 4);
-		prev = cur;
+		for (int k = 0; k < 4; k++)
+			out48k[outn++] = cur;
 	}
-	g_ext_tx_last_sample = prev;
+	g_ext_tx_last_sample = samples12k[n - 1];
 	g_ext_tx_has_last_sample = true;
 
 	if (!g_ext_tx_logged_first_chunk)
@@ -649,14 +650,31 @@ static void ardop_run_on_main(void (^block)(void))
 	});
 }
 
-static void StartCaptureInternal(void)
+static void StartCaptureInternal(bool purgeRxRing)
 {
 	Capturing = true;
-	DiscardOldSamples();
-	ClearAllMixedSamples();
-	// Drop TX-era samples accumulated while ardopmain was blocked in SoundFlush.
-	rx_ring_reset();
-	State = SearchingForLeader;
+	const bool midFrame =
+		State == AcquireSymbolSync ||
+		State == AcquireFrameSync ||
+		State == AcquireFrameType ||
+		State == AcquireFrame;
+
+	// Mic / half-duplex: drop TX-era junk and reset demod state.
+	// External full-duplex (purgeRxRing=false): keep the RX ring and, if we
+	// already entered AcquireFrame for the peer’s ConAck, do not wipe it —
+	// SoundFlush runs at the end of our ConReq and used to abort ConAck data.
+	if (purgeRxRing || !midFrame)
+	{
+		DiscardOldSamples();
+		ClearAllMixedSamples();
+		State = SearchingForLeader;
+	}
+	if (purgeRxRing)
+	{
+		rx_ring_reset();
+		g_ext_rx_carry_sum = 0;
+		g_ext_rx_carry_count = 0;
+	}
 }
 
 static void EnsureEngineObjects(void)
@@ -1345,7 +1363,7 @@ extern "C" bool OpenSoundCapture(char *devstr, int ch)
 		// Without this, Capturing stays false until after the first TX, so cold
 		// listen never decodes ConReq.
 		if (!SoundIsPlaying)
-			StartCaptureInternal();
+			StartCaptureInternal(true);
 		updateWebGuiAudioConfig(true);
 		return true;
 	}
@@ -1361,7 +1379,7 @@ extern "C" bool OpenSoundCapture(char *devstr, int ch)
 	if (ok)
 	{
 		if (!SoundIsPlaying)
-			StartCaptureInternal();
+			StartCaptureInternal(true);
 	}
 	NSLog(@"Ardop iOS: OpenSoundCapture exit ok=%d RXEnabled=%d Capturing=%d CaptureDevice=\"%s\"",
 		(int)ok, (int)RXEnabled, (int)Capturing, CaptureDevice[0] ? CaptureDevice : "NONE");
@@ -1464,13 +1482,47 @@ extern "C" void PollReceivedSamples(void)
 	if (!RXEnabled || dev_is_nosound(CaptureDevice))
 		return;
 
+	// External/full-duplex: peer ConAck often lands while StopCapture/SoundFlush
+	// still has Capturing=false. Keep it in the ring for StartCapture — do not
+	// PreprocessNewSamples (that would discard the over).
+	if (ios_external_audio_active() && !Capturing)
+	{
+		static unsigned int lastHoldLog;
+		if (State == AcquireFrame && Now - lastHoldLog > 500)
+		{
+			size_t pending = 0;
+			pthread_mutex_lock(&rx_mu);
+			pending = rx_n;
+			pthread_mutex_unlock(&rx_mu);
+			NSLog(@"Ardop iOS: Poll hold (!Capturing) AcquireFrame rx_n=%zu", pending);
+			lastHoldLog = Now;
+		}
+		return;
+	}
+
 	int16_t block[ReceiveSize];
+	size_t drained = 0;
 	while (rx_ring_pop_nowait(block, ReceiveSize) == ReceiveSize)
 	{
+		drained++;
 		if (Capturing)
 			ProcessNewSamples((short *)block, ReceiveSize);
 		else
 			(void)PreprocessNewSamples((short *)block, ReceiveSize);
+	}
+	if (ios_external_audio_active() && State == AcquireFrame)
+	{
+		static unsigned int lastAcqLog;
+		if (Now - lastAcqLog > 500)
+		{
+			size_t pending = 0;
+			pthread_mutex_lock(&rx_mu);
+			pending = rx_n;
+			pthread_mutex_unlock(&rx_mu);
+			NSLog(@"Ardop iOS: Poll AcquireFrame drained=%zu rx_n=%zu Capturing=%d",
+				drained, pending, (int)Capturing);
+			lastAcqLog = Now;
+		}
 	}
 }
 
@@ -1523,8 +1575,8 @@ extern "C" bool SoundFlush(void)
 				}
 			}
 			drainWaitMs = Now - waitStart;
-			// Small tail so the rig finishes its buffered frames before PTT drops.
-			usleep(60000);
+			// Network / null-radio sinks are already paced to air time; a fixed
+			// 60 ms tail here only eats the start of the peer's ConAck leader.
 		}
 		{
 			unsigned int overMs = (g_ext_tx_over_start_ms != 0) ? (Now - g_ext_tx_over_start_ms) : 0;
@@ -1547,7 +1599,8 @@ extern "C" bool SoundFlush(void)
 			txwff = NULL;
 		}
 
-		StartCaptureInternal();
+		// Keep RX samples that arrived during the drain wait (peer ConAck).
+		StartCaptureInternal(false);
 
 		if (WriteRxWav && !HWriteRxWav)
 			StartRxWav();
@@ -1609,7 +1662,7 @@ extern "C" bool SoundFlush(void)
 		txwff = NULL;
 	}
 
-	StartCaptureInternal();
+	StartCaptureInternal(true);
 
 	if (WriteRxWav && !HWriteRxWav)
 		StartRxWav();

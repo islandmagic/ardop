@@ -1842,8 +1842,12 @@ void CheckTimers() {
 	// Check for Timeout after a send that needs to be repeated
 
 	if ((blnEnbARQRpt || blnDISCRepeating) && Now > dttNextPlay) {
-		// No response Timeout
-		if (GetNextFrame()) {
+		// Don't interrupt an in-progress demodulation (e.g. ConAck data after
+		// frame type). Remodulating now would StopCapture/SoundFlush and reset
+		// State, aborting AcquireFrame before Decode4FSKConACK can run.
+		if (State != SearchingForLeader) {
+			dttNextPlay = Now + 200;
+		} else if (GetNextFrame()) {
 			// I think this only returns true if we have to repeat the last
 			//	Repeat mechanism for normal repeated FEC or ARQ frames
 			ZF_LOGI("[Repeating Last Frame]");

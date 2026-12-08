@@ -217,6 +217,15 @@ static void *ardopkit_pump_main(void *ctx)
 		rs_inited = true;
 	}
 
+	// Embedded path also skips ARDOPCommon processargs(), which normally
+	// enables the zf_log → NSLog console sink via ardop_log_start().
+	static bool log_started = false;
+	if (!log_started)
+	{
+		ardop_log_start(false, false);
+		log_started = true;
+	}
+
 	_callbackQueue = (configuration && configuration.callbackQueue) ? configuration.callbackQueue : dispatch_get_main_queue();
 
 	_stopRequested = false;

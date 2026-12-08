@@ -47,6 +47,10 @@ static bool g_accept_thread_running = false;
 static uint64_t g_tx_modem_samples_pending = 0;
 static unsigned int g_tx_over_start_ms = 0;
 
+/// Leftover wire samples when a TCP read is not a multiple of the upsample factor.
+static short g_rx_wire_carry[kUpsample];
+static size_t g_rx_wire_carry_n = 0;
+
 extern unsigned int getNow(void);
 
 static int parse_port(const char *devstr)
@@ -82,6 +86,7 @@ static void close_client_locked(void)
 		close(g_client_fd);
 		g_client_fd = -1;
 	}
+	g_rx_wire_carry_n = 0;
 }
 
 static void close_listen_locked(void)
@@ -127,10 +132,32 @@ static void *accept_main(void *ctx)
 		pthread_mutex_lock(&g_mu);
 		if (g_client_fd >= 0)
 		{
-			// One peer at a time: drop the new connection.
-			pthread_mutex_unlock(&g_mu);
-			close(client);
-			continue;
+			// Never replace during an over — a mid-ConAck replace truncates the
+			// frame (RadioMail sees frame type, never the 3 data bytes). Also do
+			// not treat a read-side FIN as "dead": the peer may be receive-only
+			// while we are still transmitting.
+			if (g_tx_modem_samples_pending > 0 || SoundIsPlaying)
+			{
+				ZF_LOGW("PCMSOCKET: rejecting extra peer on port %d (TX in progress)", g_port);
+				close(client);
+				pthread_mutex_unlock(&g_mu);
+				continue;
+			}
+			char peek;
+			ssize_t n = recv(g_client_fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+			// Only ECONNRESET / EBADF / etc. mean the socket is gone. EOF (n==0)
+			// is a half-close and the fd is still valid for our TX/RX.
+			bool dead = (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+			if (!dead)
+			{
+				ZF_LOGW("PCMSOCKET: rejecting extra peer on port %d (session active)", g_port);
+				close(client);
+				pthread_mutex_unlock(&g_mu);
+				continue;
+			}
+			ZF_LOGI("PCMSOCKET: replacing dead peer on port %d", g_port);
+			close(g_client_fd);
+			g_client_fd = -1;
 		}
 		g_client_fd = client;
 		ZF_LOGI("PCMSOCKET: peer connected on port %d", g_port);
@@ -307,6 +334,89 @@ static ssize_t write_all(int fd, const void *buf, size_t len)
 	return (ssize_t)len;
 }
 
+/// Non-blocking read of one wire chunk into the modem capture ring.
+/// Returns true if more data may be available, false on EAGAIN/EOF/error.
+/// Unlike a discard, this keeps peer ConAck audio that arrives while we are
+/// still pacing our own ConReq onto the wire (full-duplex null modem).
+static bool pcm_socket_feed_rx_chunk(int fd)
+{
+	if (fd < 0)
+		return false;
+
+	short wire[kRxChunkWire + kUpsample];
+	size_t carry = 0;
+	pthread_mutex_lock(&g_mu);
+	carry = g_rx_wire_carry_n;
+	if (carry > 0)
+	{
+		memcpy(wire, g_rx_wire_carry, carry * sizeof(short));
+		g_rx_wire_carry_n = 0;
+	}
+	pthread_mutex_unlock(&g_mu);
+
+	ssize_t got = read(fd, (uint8_t *)wire + carry * sizeof(short),
+		sizeof(wire) - carry * sizeof(short));
+	if (got < 0)
+	{
+		if (errno == EINTR)
+		{
+			pthread_mutex_lock(&g_mu);
+			memcpy(g_rx_wire_carry, wire, carry * sizeof(short));
+			g_rx_wire_carry_n = carry;
+			pthread_mutex_unlock(&g_mu);
+			return true;
+		}
+		if (errno == EAGAIN || errno == EWOULDBLOCK)
+		{
+			pthread_mutex_lock(&g_mu);
+			memcpy(g_rx_wire_carry, wire, carry * sizeof(short));
+			g_rx_wire_carry_n = carry;
+			pthread_mutex_unlock(&g_mu);
+			return false;
+		}
+		ZF_LOGW("PCMSOCKET: RX read failed (%s)", strerror(errno));
+		pthread_mutex_lock(&g_mu);
+		close_client_locked();
+		pthread_mutex_unlock(&g_mu);
+		return false;
+	}
+	if (got == 0)
+	{
+		pthread_mutex_lock(&g_mu);
+		close_client_locked();
+		pthread_mutex_unlock(&g_mu);
+		return false;
+	}
+
+	size_t sample_count = carry + (size_t)got / sizeof(short);
+	size_t modem_count = sample_count / kUpsample;
+	size_t used = modem_count * kUpsample;
+	size_t leftover = sample_count - used;
+	short modem[kRxChunkModem];
+	if (modem_count > kRxChunkModem)
+	{
+		modem_count = kRxChunkModem;
+		used = modem_count * kUpsample;
+		leftover = sample_count - used;
+	}
+	for (size_t i = 0; i < modem_count; i++)
+		modem[i] = wire[i * kUpsample];
+	if (modem_count > 0)
+		MacVirtualCaptureFeed(modem, modem_count);
+	pthread_mutex_lock(&g_mu);
+	memcpy(g_rx_wire_carry, wire + used, leftover * sizeof(short));
+	g_rx_wire_carry_n = leftover;
+	pthread_mutex_unlock(&g_mu);
+	return true;
+}
+
+/// Drain the TCP RX window into the capture ring (may run during TX pacing).
+static void pcm_socket_drain_rx_to_capture(int fd)
+{
+	while (pcm_socket_feed_rx_chunk(fd))
+		;
+}
+
 bool pcm_socket_sendto_card(int n)
 {
 	if (n <= 0)
@@ -325,36 +435,56 @@ bool pcm_socket_sendto_card(int n)
 		return true;
 	}
 
-	// Upsample 12 kHz → 48 kHz (repeat each sample 4×).
-	size_t wire_count = (size_t)n * kUpsample;
-	short *wire = (short *)malloc(wire_count * sizeof(short));
-	if (wire == NULL)
-		return false;
-	const short *src = &txbuffer[TxIndex][0];
-	for (int i = 0; i < n; i++)
-	{
-		short s = src[i];
-		for (int u = 0; u < kUpsample; u++)
-			wire[(size_t)i * kUpsample + (size_t)u] = s;
-	}
-
-	ssize_t wrote = write_all(fd, wire, wire_count * sizeof(short));
-	free(wire);
-	if (wrote < 0)
-	{
-		ZF_LOGW("PCMSOCKET: TX write failed (%s)", strerror(errno));
-		pthread_mutex_lock(&g_mu);
-		close_client_locked();
-		pthread_mutex_unlock(&g_mu);
-		return false;
-	}
-
 	pthread_mutex_lock(&g_mu);
 	if (g_tx_modem_samples_pending == 0)
 		g_tx_over_start_ms = getNow();
 	g_tx_modem_samples_pending += (uint64_t)n;
+	unsigned int over_start = g_tx_over_start_ms;
+	uint64_t pending_after = g_tx_modem_samples_pending;
 	pthread_mutex_unlock(&g_mu);
 	SoundIsPlaying = true;
+
+	// Upsample 12 kHz → 48 kHz (repeat each sample 4×) and pace onto the wire
+	// in real time. Dumping a whole over at once makes the peer hear ConAck
+	// before it has finished its own ConReq and purged its RX ring.
+	const short *src = &txbuffer[TxIndex][0];
+	size_t modem_sent = 0;
+	ZF_LOGI("PCMSOCKET: SendtoCard begin n=%d pending_after=%llu", n,
+		(unsigned long long)pending_after);
+	while (modem_sent < (size_t)n)
+	{
+		size_t modem_chunk = (size_t)n - modem_sent;
+		if (modem_chunk > kRxChunkModem)
+			modem_chunk = kRxChunkModem;
+		short wire[kRxChunkWire];
+		for (size_t i = 0; i < modem_chunk; i++)
+		{
+			short s = src[modem_sent + i];
+			for (int u = 0; u < kUpsample; u++)
+				wire[i * kUpsample + (size_t)u] = s;
+		}
+		if (write_all(fd, wire, modem_chunk * kUpsample * sizeof(short)) < 0)
+		{
+			ZF_LOGW("PCMSOCKET: TX write failed (%s)", strerror(errno));
+			pthread_mutex_lock(&g_mu);
+			close_client_locked();
+			pthread_mutex_unlock(&g_mu);
+			return false;
+		}
+		modem_sent += modem_chunk;
+
+		// Sleep until this chunk's air time has elapsed from the over start.
+		// While waiting, drain RX into the capture ring (not discard) so a
+		// full-duplex loopback peer's ConAck is not dropped under our ConReq.
+		uint64_t samples_through_over = pending_after - (uint64_t)n + (uint64_t)modem_sent;
+		unsigned int due_ms = over_start + (unsigned int)((samples_through_over * 1000ULL) / (uint64_t)kModemRate);
+		while ((int)(due_ms - getNow()) > 0)
+		{
+			pcm_socket_drain_rx_to_capture(fd);
+			usleep(1000);
+		}
+	}
+	ZF_LOGI("PCMSOCKET: SendtoCard done n=%d modem_sent=%zu", n, modem_sent);
 	return true;
 }
 
@@ -367,43 +497,7 @@ void pcm_socket_poll_received(void)
 	if (!open || fd < 0)
 		return;
 
-	short wire[kRxChunkWire];
-	for (;;)
-	{
-		ssize_t got = read(fd, wire, sizeof(wire));
-		if (got < 0)
-		{
-			if (errno == EINTR)
-				continue;
-			if (errno == EAGAIN || errno == EWOULDBLOCK)
-				return;
-			ZF_LOGW("PCMSOCKET: RX read failed (%s)", strerror(errno));
-			pthread_mutex_lock(&g_mu);
-			close_client_locked();
-			pthread_mutex_unlock(&g_mu);
-			return;
-		}
-		if (got == 0)
-		{
-			pthread_mutex_lock(&g_mu);
-			close_client_locked();
-			pthread_mutex_unlock(&g_mu);
-			return;
-		}
-		size_t sample_count = (size_t)got / sizeof(short);
-		// Downsample 48 kHz → 12 kHz by taking every 4th sample.
-		size_t modem_count = sample_count / kUpsample;
-		if (modem_count == 0)
-			return;
-		short modem[kRxChunkModem];
-		if (modem_count > kRxChunkModem)
-			modem_count = kRxChunkModem;
-		for (size_t i = 0; i < modem_count; i++)
-			modem[i] = wire[i * kUpsample];
-		MacVirtualCaptureFeed(modem, modem_count);
-		if (got < (ssize_t)sizeof(wire))
-			return;
-	}
+	pcm_socket_drain_rx_to_capture(fd);
 }
 
 bool pcm_socket_sound_flush(void)

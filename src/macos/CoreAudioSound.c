@@ -35,6 +35,7 @@
 #include "common/wav.h"
 #include "PCMSocketSound.h"
 
+extern int Number;  // Samples waiting in txbuffer (Modulate.c)
 extern char DecodeWav[5][256];
 extern struct WavFile *txwff;  // For recording of filtered TX audio
 
@@ -2262,7 +2263,8 @@ bool OpenSoundPlayback(char *devstr, int ch)
         Pch = ch;
         ZF_LOGI("Playback PCMSOCKET selected (%s)", PlaybackDevice);
         ReinitCoreAudioIfNeeded();
-        updateWebGuiAudioConfig(false);
+        // Skip updateWebGuiAudioConfig: WebGUI closes devices missing from
+        // AudioDevices[], and PCMSOCKET is a synthetic loopback name.
         snprintf(last_tx_dev, DEVSTRSZ, "%s", PlaybackDevice);
         return true;
     }
@@ -2333,7 +2335,8 @@ bool OpenSoundCapture(char *devstr, int ch)
         Cch = ch;
         ZF_LOGI("Capture PCMSOCKET selected (%s)", CaptureDevice);
         ReinitCoreAudioIfNeeded();
-        updateWebGuiAudioConfig(false);
+        // Skip updateWebGuiAudioConfig: WebGUI closes devices missing from
+        // AudioDevices[], and PCMSOCKET is a synthetic loopback name.
         snprintf(last_rx_dev, DEVSTRSZ, "%s", CaptureDevice);
         return true;
     }
@@ -2593,6 +2596,11 @@ bool SoundFlush()
 {
     if (pcm_socket_is_device(PlaybackDevice))
     {
+        // Match Linux/iOS: append trailer and send the partial last block.
+        // Without this, ConAck stops after N×SendSize samples — RadioMail
+        // decodes the frame type then starves waiting for the 3 data bytes.
+        if (TXEnabled && AddTrailer())
+            (void)SendtoCard(Number);
         bool ok = pcm_socket_sound_flush();
         KeyPTT(false);
         return ok && TXEnabled;

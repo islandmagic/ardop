@@ -1046,14 +1046,18 @@ void ProcessNewSamples(short * Samples, int nSamples) {
 
 	rawSamplesLength = 0;
 
-	if (nSamples < 1024)
+	// Leader search / busy FFT need ≥1024 samples. Once a leader is found,
+	// MixNCOFilter and AcquireFrame can consume smaller chunks — required for
+	// external-audio loopbacks that deliver 20 ms (240-sample) blocks.
+	if (nSamples < 1024 && State == SearchingForLeader)
 	{
 		memmove(rawSamples, Samples, nSamples * 2);
 		rawSamplesLength = nSamples;
 		return;  // FFT needs 1024 samples
 	}
 
-	UpdateBusyDetector(Samples);
+	if (State == SearchingForLeader)
+		UpdateBusyDetector(Samples);
 
 	// searchforleader runs on unmixed and unfilered samples
 
@@ -1214,6 +1218,12 @@ void ProcessNewSamples(short * Samples, int nSamples) {
 			ClearAllMixedSamples();
 			DiscardOldSamples();
 			ZF_LOGD("poor frame type decode");
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+			{
+				extern void ardop_ios_nslog(const char *line);
+				ardop_ios_nslog("Ardop: poor frame type decode");
+			}
+#endif
 
 			// stcStatus.BackColor = SystemColors.Control
 			// stcStatus.Text = ""
@@ -1222,6 +1232,14 @@ void ProcessNewSamples(short * Samples, int nSamples) {
 		}
 		else
 		{
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+			{
+				extern void ardop_ios_nslog(const char *line);
+				char msg[96];
+				snprintf(msg, sizeof(msg), "Ardop: got frame type 0x%02X %s", intFrameType & 0xFF, Name(intFrameType));
+				ardop_ios_nslog(msg);
+			}
+#endif
 			// Get Frame info and Initialise Demodulate variables
 
 			// We've used intMFSReadPtr samples, so remove from Buffer
@@ -1359,6 +1377,16 @@ void ProcessNewSamples(short * Samples, int nSamples) {
 			}
 
 			State = AcquireFrame;
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+			{
+				extern void ardop_ios_nslog(const char *line);
+				char msg[128];
+				snprintf(msg, sizeof(msg),
+					"Ardop: AcquireFrame type=0x%02X symbolsLeft=%d dataLen=%d rsLen=%d filtLen=%d sps=%d",
+					intFrameType & 0xFF, SymbolsLeft, intDataLen, intRSLen, intFilteredMixedSamplesLength, intSampPerSym);
+				ardop_ios_nslog(msg);
+			}
+#endif
 
 			if (ProtocolMode == FEC && IsDataFrame(intFrameType) && ProtocolState != FECSend)
 				SetARDOPProtocolState(FECRcv);
@@ -2674,6 +2702,20 @@ bool Demod1Car4FSK()
 			if (!compactFilteredMixedSamples(Start, "Demod1Car4FSK"))
 				return false;
 
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+			{
+				static unsigned int lastWaitLog;
+				if (Now - lastWaitLog > 500) {
+					extern void ardop_ios_nslog(const char *line);
+					char msg[128];
+					snprintf(msg, sizeof(msg),
+						"Ardop: Demod1Car4FSK wait len=%d need=%.0f left=%d sps=%d start=%d",
+						intFilteredMixedSamplesLength, intSampPerSym * 4.5, SymbolsLeft, intSampPerSym, Start);
+					ardop_ios_nslog(msg);
+					lastWaitLog = Now;
+				}
+			}
+#endif
 			return false;  // Wait for more samples
 		}
 
@@ -2709,10 +2751,19 @@ bool Demod1Car4FSK()
 			DiscardOldSamples();
 			ClearAllMixedSamples();
 			State = SearchingForLeader;
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+			{
+				extern void ardop_ios_nslog(const char *line);
+				ardop_ios_nslog("Ardop: Demod1Car4FSK complete");
+			}
+#endif
 		}
 	}
 	return true;
 }
+
+// Note: if AcquireFrame stalls waiting for ConAck data, CheckTimers defers
+// ConReq repeats until State returns to SearchingForLeader.
 
 short intSdftSamples[5 * MAXDFTLEN / 2];
 const short intHalfDftlenZeros[MAXDFTLEN / 2];
@@ -3624,6 +3675,15 @@ bool DecodeFrame(int xxx, uint8_t bytData[MAX_DATA_LENGTH])
 				DrawRXFrame(1, Name(intFrameType));
 				wg_send_rxframet(0, 1, Name(intFrameType));
 			}
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+			{
+				extern void ardop_ios_nslog(const char *line);
+				char msg[96];
+				snprintf(msg, sizeof(msg), "Ardop: Decode4FSKConACK %s timing=%d",
+					blnDecodeOK ? "OK" : "FAIL", intTiming);
+				ardop_ios_nslog(msg);
+			}
+#endif
 
 		break;
 
@@ -3679,6 +3739,16 @@ bool DecodeFrame(int xxx, uint8_t bytData[MAX_DATA_LENGTH])
 		case ConReq2000F:  // 0x31-0x38
 
 			blnDecodeOK = Decode4FSKConReq(&LastDecodedStationCaller, &LastDecodedStationTarget);
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+			{
+				extern void ardop_ios_nslog(const char *line);
+				char msg[128];
+				snprintf(msg, sizeof(msg), "Ardop: Decode4FSKConReq %s %s>%s",
+					blnDecodeOK ? "OK" : "FAIL",
+					LastDecodedStationCaller.str, LastDecodedStationTarget.str);
+				ardop_ios_nslog(msg);
+			}
+#endif
 			if (blnDecodeOK) {
 				DrawRXFrame(1, Name(intFrameType));
 				char fr_info[32] = "";
@@ -3975,7 +4045,7 @@ bool DecodeFrame(int xxx, uint8_t bytData[MAX_DATA_LENGTH])
 
 	if (blnDecodeOK)
 	{
-		ZF_LOGI("[DecodeFrame] Frame: %s Decode PASS,  Quality= %d,  RS fixed %d (of %d max).", Name(intFrameType),  intLastRcvdFrameQuality, totalRSErrors, (intRSLen / 2) * intNumCar);
+			ZF_LOGI("[DecodeFrame] Frame: %s Decode PASS,  Quality= %d,  RS fixed %d (of %d max).", Name(intFrameType),  intLastRcvdFrameQuality, totalRSErrors, (intRSLen / 2) * intNumCar);
 		wg_send_quality(0, intLastRcvdFrameQuality, totalRSErrors, (intRSLen / 2) * intNumCar);
 
 		if (frameLen > 0) {
