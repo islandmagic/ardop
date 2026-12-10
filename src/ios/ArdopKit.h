@@ -35,9 +35,21 @@ typedef NS_ENUM(NSInteger, ArdopKitRunState) {
 - (instancetype)initWithData:(NSData *)data tag:(NSString *)tag NS_DESIGNATED_INITIALIZER;
 @end
 
+/// How external (network) audio is resampled between the modem’s 12 kHz and the
+/// host’s 48 kHz PCM.
+typedef NS_ENUM(NSInteger, ArdopKitExternalAudioMode) {
+	/// Linear TX upsample + boxcar RX decimate — for real radios.
+	ArdopKitExternalAudioModeRadio = 0,
+	/// Repeat-4 TX + take-every-4th RX — matches ardopcf PCMSOCKET null modem.
+	ArdopKitExternalAudioModeNullModem = 1,
+};
+
 @interface ArdopKitConfiguration : NSObject
 // If nil, callbacks are delivered on the main queue.
 @property (nonatomic, strong, nullable) dispatch_queue_t callbackQueue;
+/// Defaults to ``ArdopKitExternalAudioModeRadio``. Set
+/// ``ArdopKitExternalAudioModeNullModem`` only for the PCM-socket loopback gate.
+@property (nonatomic, assign) ArdopKitExternalAudioMode externalAudioMode;
 @end
 
 @protocol ArdopKitDelegate <NSObject>
@@ -100,6 +112,10 @@ typedef void (^ArdopKitPTTHandler)(BOOL on);
 - (void)disableExternalAudio;
 // Feed rig RX audio: PCM 16-bit LE mono 48 kHz. Call serially (one queue).
 - (void)feedExternalReceivedAudio:(NSData *)pcm48k;
+
+/// Test helpers: convert one PCM16 mono buffer. Independent of a running modem.
++ (NSData *)upsample12kTo48k:(NSData *)pcm12k mode:(ArdopKitExternalAudioMode)mode;
++ (NSData *)downsample48kTo12k:(NSData *)pcm48k mode:(ArdopKitExternalAudioMode)mode;
 
 @end
 

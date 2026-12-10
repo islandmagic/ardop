@@ -155,19 +155,28 @@ bool BusyDetect3(float * dblMag, int intStart, int intStop)  // this only called
 	return blnLastBusy;
 }
 
+// BusyDetect3() can request up to bins 3..203 inclusive (201 samples) when
+// ARQBW is 2000 and TUNINGRANGE is 200 — the HostInterface max. Keep these
+// scratch arrays large enough for that span.
+enum { kBusyDetectSortCap = 256 };
+
 VOID SortSignals(float * dblMag, int intStartBin, int intStopBin, int intNumBins, float *  dblAVGSignalPerBin, float *  dblAVGBaselinePerBin)
 {
 	// puts the top intNumber of bins between intStartBin and intStopBin into dblAVGSignalPerBin, the rest into dblAvgBaselinePerBin
 	// for decent accuracy intNumBins should be < 75% of intStopBin-intStartBin)
 
-	float dblAVGSignal[200] = {0};  // intNumBins
-	float dblAVGBaseline[200] = {0};  // intStopBin - intStartBin - intNumBins
+	float dblAVGSignal[kBusyDetectSortCap] = {0};  // intNumBins
+	float dblAVGBaseline[kBusyDetectSortCap] = {0};  // intStopBin - intStartBin - intNumBins
 
 	float dblSigSum = 0;
 	float dblTotalSum = 0;
 	int intSigPtr = 0;
 	int intBasePtr = 0;
 	int i, j, k;
+	int span = (intStopBin - intStartBin) + 1;
+
+	if (span < 1 || intNumBins < 1 || intNumBins >= span || intNumBins > kBusyDetectSortCap)
+		return;
 
 	for (i = 0; i <  intNumBins; i++)
 	{
@@ -214,13 +223,19 @@ VOID SortSignals2(float * dblMag, int intStartBin, int intStopBin, int intNumBin
 
 	// This version uses a native sort function which is much faster and reduces CPU loading significantly on wide bandwidths.
 
-	float dblSort[200];
+	float dblSort[kBusyDetectSortCap];
 	float dblSum1 = 0, dblSum2 = 0;
 	int numtoSort = (intStopBin - intStartBin) + 1, i;
+	int baselineDenom;
 
-	memcpy(dblSort, &dblMag[intStartBin], numtoSort * sizeof(float));
+	if (numtoSort < 1 || intNumBins < 1 || intNumBins >= numtoSort)
+		return;
+	if (numtoSort > kBusyDetectSortCap)
+		return;
 
-	qsort((void *)dblSort, numtoSort, sizeof(float), compare);
+	memcpy(dblSort, &dblMag[intStartBin], (size_t)numtoSort * sizeof(float));
+
+	qsort((void *)dblSort, (size_t)numtoSort, sizeof(float), compare);
 
 	for (i = numtoSort -1; i >= 0; i--)
 	{
@@ -230,6 +245,11 @@ VOID SortSignals2(float * dblMag, int intStartBin, int intStopBin, int intNumBin
 			dblSum2 += dblSort[i];
 	}
 
+	// Historical divisor from ardopcf (kept for busy-detector calibration).
+	baselineDenom = intStopBin - intStartBin - intNumBins - 1;
+	if (baselineDenom < 1)
+		return;
+
 	*dblAVGSignalPerBin = dblSum1 / intNumBins;
-	*dblAVGBaselinePerBin = dblSum2 / (intStopBin - intStartBin - intNumBins - 1);
+	*dblAVGBaselinePerBin = dblSum2 / baselineDenom;
 }

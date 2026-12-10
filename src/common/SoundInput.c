@@ -1221,7 +1221,9 @@ void ProcessNewSamples(short * Samples, int nSamples) {
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
 			{
 				extern void ardop_ios_nslog(const char *line);
-				ardop_ios_nslog("Ardop: poor frame type decode");
+				char msg[96];
+				snprintf(msg, sizeof(msg), "Ardop: poor frame type decode Offset= %.1f Hz", dblOffsetHz);
+				ardop_ios_nslog(msg);
 			}
 #endif
 
@@ -2079,6 +2081,15 @@ bool SearchFor2ToneLeader3(short * intNewSamples, int Length, float * dblOffsetH
 				snprintf(strDecodeCapture, sizeof(strDecodeCapture),
 					"Ldr; S:N(3KHz) Early= %f dB, Full %f dB, Offset= %f Hz: ",
 					dblSNdBPwrEarly - 20.8f, dblSNdBPwr  - 24.77f, *dblOffsetHz);
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+				{
+					extern void ardop_ios_nslog(const char *line);
+					char msg[128];
+					snprintf(msg, sizeof(msg), "Ardop: leader Offset= %.1f Hz S:N= %.1f dB",
+						*dblOffsetHz, dblSNdBPwr - 24.77f);
+					ardop_ios_nslog(msg);
+				}
+#endif
 
 				if (AccumulateStats)
 				{

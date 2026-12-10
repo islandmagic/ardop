@@ -12,6 +12,7 @@ extern "C" {
 #include <unistd.h>
 
 #include "ios/ardop_embedded_host.h"
+#include "ios/external_audio_resample.h"
 #include "common/ARDOPC.h"
 #include "common/log.h"
 #include "rockliff/rrs.h"
@@ -228,6 +229,13 @@ static void *ardopkit_pump_main(void *ctx)
 
 	_callbackQueue = (configuration && configuration.callbackQueue) ? configuration.callbackQueue : dispatch_get_main_queue();
 
+	ArdopKitExternalAudioMode mode = ArdopKitExternalAudioModeRadio;
+	if (configuration)
+		mode = configuration.externalAudioMode;
+	ArdopExtAudioSetMode(mode == ArdopKitExternalAudioModeNullModem
+		? ArdopExtAudioModeNullModem
+		: ArdopExtAudioModeRadio);
+
 	_stopRequested = false;
 	blnClosing = false;
 	_pumpStop = false;
@@ -288,6 +296,7 @@ static void *ardopkit_pump_main(void *ctx)
 
 	// Worker is gone — safe to drop C function pointers used by SoundFlush.
 	ArdopClearExternalAudio();
+	ArdopExtAudioSetMode(ArdopExtAudioModeRadio);
 	ardop_host_set_ptt_handler(NULL, NULL);
 	g_pttHandlerKit = nil;
 	g_externalAudioSink = nil;
@@ -452,6 +461,49 @@ static void *ardopkit_pump_main(void *ctx)
 	ArdopExternalAudioFeedRx((const short *)pcm48k.bytes, pcm48k.length / sizeof(short));
 }
 
++ (NSData *)upsample12kTo48k:(NSData *)pcm12k mode:(ArdopKitExternalAudioMode)mode
+{
+	if (pcm12k.length < sizeof(int16_t))
+		return [NSData data];
+	size_t n = pcm12k.length / sizeof(int16_t);
+	NSMutableData *out = [NSMutableData dataWithLength:n * 4 * sizeof(int16_t)];
+	int16_t last = 0;
+	int has_last = 0;
+	size_t written = ArdopExtAudioUpsample12kTo48k(
+		(const int16_t *)pcm12k.bytes,
+		n,
+		(int16_t *)out.mutableBytes,
+		n * 4,
+		mode == ArdopKitExternalAudioModeNullModem ? ArdopExtAudioModeNullModem : ArdopExtAudioModeRadio,
+		&last,
+		&has_last);
+	out.length = written * sizeof(int16_t);
+	return out;
+}
+
++ (NSData *)downsample48kTo12k:(NSData *)pcm48k mode:(ArdopKitExternalAudioMode)mode
+{
+	if (pcm48k.length < sizeof(int16_t))
+		return [NSData data];
+	size_t count = pcm48k.length / sizeof(int16_t);
+	size_t out_cap = count / 4 + 2;
+	NSMutableData *out = [NSMutableData dataWithLength:out_cap * sizeof(int16_t)];
+	int32_t carry_sum = 0;
+	int carry_count = 0;
+	int phase = 0;
+	size_t written = ArdopExtAudioDownsample48kTo12k(
+		(const int16_t *)pcm48k.bytes,
+		count,
+		(int16_t *)out.mutableBytes,
+		out_cap,
+		mode == ArdopKitExternalAudioModeNullModem ? ArdopExtAudioModeNullModem : ArdopExtAudioModeRadio,
+		&carry_sum,
+		&carry_count,
+		&phase);
+	out.length = written * sizeof(int16_t);
+	return out;
+}
+
 @end
 
 @implementation ArdopKitConfiguration
@@ -460,6 +512,7 @@ static void *ardopkit_pump_main(void *ctx)
 {
 	self = [super init];
 	if (!self) return nil;
+	_externalAudioMode = ArdopKitExternalAudioModeRadio;
 	return self;
 }
 

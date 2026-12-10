@@ -85,6 +85,7 @@ OBJS_IOS = \
 	$(BUILDDIR)/src/ios/ios_rig_stub.o \
 	$(BUILDDIR)/src/ios/ios_audio_globals.o \
 	$(BUILDDIR)/src/ios/ios_nslog.o \
+	$(BUILDDIR)/src/ios/external_audio_resample.o \
 	$(BUILDDIR)/src/ios/IOSAudioEngine.o \
 	$(BUILDDIR)/src/ios/ArdopKit.o \
 
