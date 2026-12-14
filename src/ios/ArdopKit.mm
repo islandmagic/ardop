@@ -33,6 +33,7 @@ typedef void (*ardop_external_tx_fn)(const short *pcm48k, size_t count, void *ct
 typedef bool (*ardop_external_tx_drained_fn)(void *ctx);
 extern "C" void ArdopSetExternalAudio(ardop_external_tx_fn tx, ardop_external_tx_drained_fn drained, void *ctx);
 extern "C" void ArdopClearExternalAudio(void);
+extern "C" void ArdopSetExternalAudioReleaseDelayMs(unsigned int ms);
 extern "C" void ArdopExternalAudioFeedRx(const short *pcm48k, size_t count);
 
 // One external sink at a time (ArdopKit is effectively a singleton around ardopmain()).
@@ -437,6 +438,11 @@ static void *ardopkit_pump_main(void *ctx)
 	g_externalAudioKit = self;
 	g_externalAudioSink = sink;
 	ArdopSetExternalAudio(ardopkit_external_tx_trampoline, ardopkit_external_tx_drained_trampoline, NULL);
+
+	NSTimeInterval releaseDelay = 0;
+	if ([sink respondsToSelector:@selector(ardopKitTransmitReleaseDelay:)])
+		releaseDelay = [sink ardopKitTransmitReleaseDelay:self];
+	ArdopSetExternalAudioReleaseDelayMs(releaseDelay > 0 ? (unsigned int)llround(releaseDelay * 1000.0) : 0U);
 }
 
 - (void)disableExternalAudio
@@ -446,6 +452,7 @@ static void *ardopkit_pump_main(void *ctx)
 	// SoundFlush — ArdopClearExternalAudio runs in -stop after pthread_join.
 	g_externalAudioSink = nil;
 	g_externalAudioKit = nil;
+	ArdopSetExternalAudioReleaseDelayMs(0);
 
 	pthread_mutex_lock(&_mu);
 	bool running = _workerRunning;

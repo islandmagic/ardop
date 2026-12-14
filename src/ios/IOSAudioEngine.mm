@@ -122,6 +122,13 @@ static int g_ext_rx_phase = 0;
 /// Wall time of KeyPTT(true) for the current over (ms, same clock as Now).
 static unsigned int g_ext_tx_over_start_ms = 0;
 static bool g_ext_tx_logged_first_chunk = false;
+/// How long the rig keeps transmitting after the sink reports drained (audio
+/// still buffered in the radio, then the silence before its un-key). Added to
+/// the ARQ repeat schedule: the other station answers the end of our audio on
+/// the air, not the drain. Without it an IC-705 on Wi-Fi repeated BREAK over the
+/// X6200's DataACK on every try. Capped so a bad value cannot stall ARQ.
+static std::atomic<unsigned int> g_ext_tx_release_delay_ms{0};
+static const unsigned int kExtTxReleaseDelayMaxMs = 3000U;
 
 static inline bool ios_external_audio_active(void)
 {
@@ -163,8 +170,17 @@ extern "C" void ArdopExternalAudioNotePtt(bool on)
 	}
 }
 
+extern "C" void ArdopSetExternalAudioReleaseDelayMs(unsigned int ms)
+{
+	if (ms > kExtTxReleaseDelayMaxMs)
+		ms = kExtTxReleaseDelayMaxMs;
+	g_ext_tx_release_delay_ms.store(ms, std::memory_order_release);
+	ZF_LOGI("Ardop iOS: external TX release delay %u ms", ms);
+}
+
 extern "C" void ArdopClearExternalAudio(void)
 {
+	g_ext_tx_release_delay_ms.store(0, std::memory_order_release);
 	g_external_audio_enabled.store(false, std::memory_order_release);
 	g_external_tx = NULL;
 	g_external_tx_drained = NULL;
@@ -1593,10 +1609,11 @@ extern "C" bool SoundFlush(void)
 			// 60 ms tail here only eats the start of the peer's ConAck leader.
 			// (Mic path below still drains via the engine; do not add a tail here.)
 		}
+		const unsigned int releaseDelayMs = g_ext_tx_release_delay_ms.load(std::memory_order_acquire);
 		{
 			unsigned int overMs = (g_ext_tx_over_start_ms != 0) ? (Now - g_ext_tx_over_start_ms) : 0;
-			ZF_LOGI("Ardop iOS: SoundFlush(external) over=%u ms drainWait=%u ms txlenMs=%d resampleMode=%d",
-				overMs, drainWaitMs, txlenMs, (int)ArdopExtAudioGetMode());
+			ZF_LOGI("Ardop iOS: SoundFlush(external) over=%u ms drainWait=%u ms txlenMs=%d releaseDelay=%u ms resampleMode=%d",
+				overMs, drainWaitMs, txlenMs, releaseDelayMs, (int)ArdopExtAudioGetMode());
 		}
 		g_ext_tx_has_last_sample = false;
 		g_ext_tx_logged_first_chunk = false;
@@ -1604,7 +1621,7 @@ extern "C" bool SoundFlush(void)
 
 		SoundIsPlaying = false;
 		if (blnEnbARQRpt > 0 || blnDISCRepeating)
-			dttNextPlay = Now + intFrameRepeatInterval + extraDelay;
+			dttNextPlay = Now + intFrameRepeatInterval + extraDelay + releaseDelayMs;
 
 		KeyPTT(false);
 

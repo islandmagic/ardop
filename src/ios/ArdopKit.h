@@ -72,6 +72,13 @@ typedef NS_ENUM(NSInteger, ArdopKitExternalAudioMode) {
 // Return YES once all TX audio previously handed over has fully played out at the
 // rig. Polled from the modem thread after each transmission to time PTT release.
 - (BOOL)ardopKitIsTransmitAudioDrained:(ArdopKit *)kit;
+@optional
+// Seconds the rig keeps transmitting after -ardopKitIsTransmitAudioDrained: first
+// returns YES: audio still buffered in the radio, plus any silence sent before it
+// is un-keyed. ARQ repeat timers start this much later, so a repeat does not go
+// out over the other station's reply. Read once by -enableExternalAudioWithSink:.
+// Not implemented: 0.
+- (NSTimeInterval)ardopKitTransmitReleaseDelay:(ArdopKit *)kit;
 @end
 
 /// Called on the modem thread when the modem asserts / releases PTT (before the
