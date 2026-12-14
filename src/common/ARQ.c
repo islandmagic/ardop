@@ -1506,6 +1506,19 @@ void ProcessRcvdARQFrame(UCHAR intFrameType, UCHAR * bytData, int DataLen, bool 
 				if (CheckForDisconnect())
 					return;
 
+				// Our DISC went out and END has not come back: the ISS is still
+				// repeating IDLE, so it missed the DISC. Answer with DISC again,
+				// counted against the same 5 tries, not DataACK. Answered with
+				// DataACK, the ISS kept repeating IDLE, each IDLE landed before
+				// the scheduled DISC repeat, and the session only closed when a
+				// host timed out (33 s, IC-705 Wi-Fi <-> X6200 TCI).
+				if (blnDISCRepeating) {
+					ZF_LOGI("[ARDOPprotocol.ProcessRcvdARQFrame]  IDLE received while DISC unanswered. Repeating DISC");
+					if (GetNextARQFrame())  // encodes DISC, or ends the session after 5 tries
+						RemodulateLastFrame();  // only returns when all sent
+					return;
+				}
+
 				if ((AutoBreak && bytDataToSendLength > 0) || blnBREAKCmd
 					|| (LastIDFrameTime != 0 && Now > LastIDFrameTime + 540000)  // 9 minutes, so BREAK
 				) {
