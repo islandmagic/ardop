@@ -183,3 +183,8 @@ What you’ll observe:
 - The wrapper and audio engine handle basic operation but do not yet implement full iOS interruption/route-change recovery (e.g. phone calls, unplugging audio interfaces). If your app targets real-world use, you’ll likely want to restart audio/modem on interruption events.
 - Rig control (serial/CM108/hamlib) is intentionally out of scope for iOS in this embedded build.
 
+### Licence
+
+The ArdopKit embedding and the other changes on this branch by Georges Auberger (Island Magic Co.) are released under the MIT licence, the same terms as ardopcf. See [LICENSE](../../LICENSE) at the root of the repository. This covers the files in `src/ios/`, `src/macos/PCMSocketSound.c` and `src/macos/PCMSocketSound.h`, and his changes to other files on this branch.
+
+Copyright (c) 2026 Georges Auberger
