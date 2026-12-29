@@ -86,6 +86,14 @@ typedef NS_ENUM(NSInteger, ArdopKitExternalAudioMode) {
 /// network rig so CI-V PTT leads the first TX audio datagram of the over.
 typedef void (^ArdopKitPTTHandler)(BOOL on);
 
+/// Receives the modem's log lines: leaders, frame types, decode results. Called
+/// on the modem thread, so it must not block.
+typedef void (^ArdopKitLogHandler)(NSString *line);
+
+/// Sends log lines to the host app instead of the system log. Applies to every
+/// ArdopKit in the process. Pass nil to go back to the system log.
+FOUNDATION_EXPORT void ArdopKitSetLogHandler(ArdopKitLogHandler _Nullable handler);
+
 @interface ArdopKit : NSObject
 
 @property (nonatomic, weak, nullable) id<ArdopKitDelegate> delegate;
