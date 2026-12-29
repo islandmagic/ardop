@@ -124,6 +124,10 @@ Implement `ArdopKitDelegate` methods to receive events:
   - `message.tag` is a 3-character tag describing the payload class.
   - `message.data` is the raw bytes for that tag.
 
+### Log lines
+
+`ArdopKitSetLogHandler(handler)` sends the modem's log lines (leaders heard, frame types, decode results) to your app instead of the system log. It applies to the whole process and is called on the modem thread, so it must not block. Without a handler the lines go to the system log, as before.
+
 ### Data tags (what they mean)
 
 The modem emits received bytes through the host interface with a short tag:
