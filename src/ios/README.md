@@ -187,3 +187,10 @@ What you’ll observe:
 - The wrapper and audio engine handle basic operation but do not yet implement full iOS interruption/route-change recovery (e.g. phone calls, unplugging audio interfaces). If your app targets real-world use, you’ll likely want to restart audio/modem on interruption events.
 - Rig control (serial/CM108/hamlib) is intentionally out of scope for iOS in this embedded build.
 
+### License
+
+ArdopKit and Island Magic Co.'s other changes to ardopcf in this repository are released under the MIT license, the same terms as ardopcf. See [LICENSE](../../LICENSE).
+
+Copyright (c) 2026 Island Magic Co.
+
+Code by other contributors remains under their own copyright.
